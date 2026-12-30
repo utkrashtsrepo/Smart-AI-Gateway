@@ -85,8 +85,8 @@ Rather than introducing 400ms of extra latency with an LLM-based classifier, the
   - Cheap tier (`openai/gpt-oss-20b`): **$0.05 / $0.08** per 1M tokens (input / output)
   - Strong tier (`openai/gpt-oss-120b`): **$0.59 / $0.79** per 1M tokens (input / output)
 - **Two-Tier Response Caching (Exact + Semantic, LRU + TTL)**:
-  - **Tier 1 (Exact SHA-256 Cache)**: Returns identical repeat queries in **<1ms at $0.00 cost**.
-  - **Tier 2 (Semantic Cache)**: Embeds single-turn queries locally via `fastembed` (`BAAI/bge-small-en-v1.5`) and matches paraphrases using L2-normalized cosine similarity (`>= 0.90` threshold), isolated by `(routed_model, system_prompt)` with LRU eviction and TTL expiration.
+  - **Tier 1 (Exact Match)**: Deterministic SHA-256 hashed cache returns identical repeat queries in **<1ms at \$0.00 cost**.
+  - **Tier 2 (Semantic Cache)**: Uses local `fastembed` (`BAAI/bge-small-en-v1.5`) embeddings + cosine similarity ($\ge 0.90$) with LRU eviction, TTL expiration, and `(model, system_prompt)` isolation to serve paraphrased queries at **\$0.00 cost**.
 - **Resilience Layer**: Exponential backoff with jitter and automated Groq rate-limit TPM/RPM retry hints.
 - **Automatic Fallback**: Transparently re-routes to secondary models upon provider failure without throwing 5xx errors to clients.
 
@@ -137,23 +137,22 @@ The 30-task exam benchmark was evaluated across **3 policies**:
 | **Cost Savings vs Strong** | 86.5% | 0.0% (Baseline) | **36.2% Savings** |
 | **Average Latency** | 2,912.8 ms | 2,179.0 ms | 2,280.1 ms |
 
-> **Key Takeaway**: The Auto-Router achieved an **80.0% pass rate** (outperforming Always-Strong at 70.0%) while cutting total LLM expenditure by **36.2%** compared to Always-Strong.
+> **Key Takeaway**: The Auto-Router achieves an **80.0% pass rate** (outperforming Always-Strong at 70.0%) while cutting total LLM expenditure by **36.2%**.
 
-### Two-Tier Cache Benchmark (100 Queries)
+### Two-Tier Cache Benchmark (100 Queries: Exact + Semantic)
 
-Evaluated 100 mixed queries (30 unique, 25 exact repeats, 30 paraphrases, 15 distinct lookalikes) through `chat_completions` (`USE_MOCK_PROVIDER=true` with real `BAAI/bge-small-en-v1.5` embeddings and catalog token pricing):
+Evaluated across a 100-query workload (30 unique, 25 exact repeats, 30 semantic paraphrases, 15 distinct lookalikes) using `BAAI/bge-small-en-v1.5` embeddings (`threshold=0.90`) in mock provider mode with catalog token pricing:
 
-| Metric | Result |
+| Metric | Value |
 | :--- | :---: |
-| **Total Cached Hits** | **46 / 100 (46.0%)** |
-| — Exact Cache Hits (SHA-256) | 25 (25.0%) — **0.51 ms** avg |
-| — Semantic Cache Hits ($\ge 0.90$ sim) | 21 (21.0%) — **36.71 ms** avg |
-| **Cache Misses (LLM Calls)** | 54 (54.0%) — **51.57 ms** avg (mock) |
-| **Uncached Baseline Cost** | \$0.000743 |
-| **Actual Cost (With Cache)** | **\$0.000347** |
-| **Cost Savings** | **53.3%** (\$0.000396 saved) |
+| **Total Cache Hit Rate** | **46.0% (46 / 100)** |
+| — Exact Cache Hits (SHA-256) | 25 (25.0%) |
+| — Semantic Cache Hits ($\ge 0.90$ cosine sim) | 21 (21.0%) |
+| **Avg Latency (Exact Hit)** | **0.51 ms** |
+| **Avg Latency (Semantic Hit)** | **36.71 ms** |
+| **Cost Savings (vs Uncached Baseline)** | **53.3%** |
 
-We also include a **50-query adversarial edge-case suite** ([semantictest.txt](semantictest.txt), run via `evals/run_semantic_test.py`) covering paraphrases, entity/language/operator swaps, negations, and model/system-prompt isolation (**74.0% accuracy**, **7.07 ms** avg lookup latency).
+A **50-query semantic edge-case suite** (`semantictest.txt`) also tests paraphrases, entity/country swaps, operator/number swaps, negations, model/system-prompt isolation, and prompt-injection lookalikes (`37/50` or `74.0%` accuracy at `7.07 ms` avg lookup latency).
 
 ---
 
@@ -165,7 +164,7 @@ smart-ai-gateway/
 │   ├── config.py             # Settings, pricing catalog per 1M tokens
 │   ├── schemas.py            # Pydantic schemas for requests, responses, metrics
 │   ├── database.py           # aiosqlite asynchronous persistence for LLMOps
-│   ├── cache.py              # Exact SHA-256 & Semantic (fastembed) LRU+TTL caches
+│   ├── cache.py              # In-memory TTL + LRU exact & semantic response caches
 │   ├── router.py             # Multi-signal heuristic Auto-Router with regex boundaries
 │   ├── reliability.py        # Exponential backoff retries & fallback failover
 │   ├── logger.py             # LLMOps logging and cost calculations
@@ -229,10 +228,17 @@ uv run pytest -v
 
 All 24 unit and integration tests will execute across routing heuristics, word-boundary edge cases, exact & semantic caching (LRU + TTL), fallback failover, and agent tool execution.
 
-### 4. Run the Benchmark Exam
+### 4. Run the Evaluation & Cache Benchmarks
 
 ```bash
+# 30-task multi-policy agent benchmark
 uv run python evals/run_benchmark.py
+
+# 50-query semantic cache edge-case test (uses semantictest.txt)
+uv run python evals/run_semantic_test.py
+
+# 100-query exact + semantic cache hit rate & cost savings benchmark
+uv run python evals/run_100_cache_benchmark.py
 ```
 
 Runs the 30-task exam under all 3 policies with isolated cache testing and generates:
