@@ -1,7 +1,9 @@
 """Tests for in-memory response caching, retry backoff, and fallback failover."""
 
+import asyncio
+import numpy as np
 import pytest
-from app.cache import ResponseCache
+from app.cache import ResponseCache, SemanticCache
 from app.providers.mock_provider import MockProvider
 from app.reliability import ReliabilityManager
 
@@ -63,3 +65,79 @@ async def test_automatic_fallback_when_primary_exhausted():
 
     assert resp is not None
     assert fallback_used is True
+
+
+def _test_embedder(text: str) -> np.ndarray:
+    """Deterministic unit-vector embedder for fast offline semantic cache tests."""
+    lower = text.lower()
+    if "france" in lower or "paris" in lower:
+        return np.array([1.0, 0.1, 0.0], dtype=np.float32)
+    if "france" not in lower and "capital" in lower and "japan" in lower:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    if "python" in lower:
+        return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    return np.array([0.5, 0.5, 0.5], dtype=np.float32)
+
+
+@pytest.mark.asyncio
+async def test_semantic_cache_similarity_hit_and_miss():
+    sem_cache = SemanticCache(threshold=0.90, max_entries=10, ttl_seconds=60, embed_fn=_test_embedder)
+
+    await sem_cache.set("What is the capital of France?", "mock-cheap", {"answer": "Paris"})
+
+    # Semantically similar paraphrase -> hit
+    hit, score = await sem_cache.get("Tell me France's capital city", "mock-cheap")
+    assert hit == {"answer": "Paris"}
+    assert score >= 0.90
+
+    # Different topic -> miss
+    miss, low_score = await sem_cache.get("What is the capital of Japan?", "mock-cheap")
+    assert miss is None
+    assert low_score < 0.90
+
+    # Different model or different system prompt -> isolated miss
+    diff_model, _ = await sem_cache.get("Tell me France's capital city", "mock-strong")
+    assert diff_model is None
+
+    diff_sys, _ = await sem_cache.get(
+        "Tell me France's capital city", "mock-cheap", system_prompt="Answer in Spanish"
+    )
+    assert diff_sys is None
+
+
+@pytest.mark.asyncio
+async def test_semantic_cache_lru_eviction():
+    sem_cache = SemanticCache(threshold=0.90, max_entries=2, ttl_seconds=60, embed_fn=_test_embedder)
+
+    await sem_cache.set("What is the capital of France?", "mock-cheap", {"answer": "Paris"})
+    await sem_cache.set("What is the capital of Japan?", "mock-cheap", {"answer": "Tokyo"})
+
+    # Access France -> refreshes its LRU position so Japan becomes least recently used
+    hit, _ = await sem_cache.get("Tell me France's capital", "mock-cheap")
+    assert hit == {"answer": "Paris"}
+
+    # Insert 3rd entry -> should evict Japan
+    await sem_cache.set("Explain Python decorators", "mock-cheap", {"answer": "Python"})
+
+    assert await sem_cache.size() == 2
+    france_hit, _ = await sem_cache.get("What is the capital of France?", "mock-cheap")
+    japan_miss, _ = await sem_cache.get("What is the capital of Japan?", "mock-cheap")
+    python_hit, _ = await sem_cache.get("Explain Python decorators", "mock-cheap")
+
+    assert france_hit == {"answer": "Paris"}
+    assert japan_miss is None
+    assert python_hit == {"answer": "Python"}
+
+
+@pytest.mark.asyncio
+async def test_semantic_cache_ttl_expiration():
+    sem_cache = SemanticCache(threshold=0.90, max_entries=10, ttl_seconds=1, embed_fn=_test_embedder)
+
+    await sem_cache.set("What is the capital of France?", "mock-cheap", {"answer": "Paris"}, custom_ttl=0.05)
+    hit, _ = await sem_cache.get("Tell me France's capital", "mock-cheap")
+    assert hit == {"answer": "Paris"}
+
+    await asyncio.sleep(0.08)
+    expired_miss, _ = await sem_cache.get("Tell me France's capital", "mock-cheap")
+    assert expired_miss is None
+    assert await sem_cache.size() == 0

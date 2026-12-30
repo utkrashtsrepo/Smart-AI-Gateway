@@ -89,3 +89,54 @@ async def test_metrics_and_logs():
         assert len(logs) >= 1
         assert logs[0]["endpoint"] in ("/v1/chat", "/v1/chat/completions")
 
+
+@pytest.mark.asyncio
+async def test_semantic_caching_endpoint(monkeypatch):
+    import numpy as np
+    from app.cache import response_cache, semantic_cache
+
+    await response_cache.clear()
+    await semantic_cache.clear()
+
+    def mock_embed(text: str) -> np.ndarray:
+        if "mars" in text.lower() or "red planet" in text.lower():
+            return np.array([1.0, 0.05, 0.0], dtype=np.float32)
+        return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    monkeypatch.setattr(semantic_cache, "_custom_embed_fn", mock_embed)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Initial prompt -> miss
+        res1 = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Tell me an interesting fact about Mars."}],
+                "use_cache": True,
+            },
+        )
+        assert res1.status_code == 200
+        assert res1.json()["gateway_metadata"]["cache_hit"] is False
+
+        # 2. Rephrased prompt -> misses exact SHA-256 cache, hits semantic cache!
+        res2 = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Share a cool fact about the red planet."}],
+                "use_cache": True,
+            },
+        )
+        assert res2.status_code == 200
+        meta2 = res2.json()["gateway_metadata"]
+        assert meta2["cache_hit"] is True
+        assert meta2["cache_type"] == "semantic"
+        assert meta2["cost_usd"] == 0.0
+        assert meta2["semantic_similarity"] >= 0.90
+
+        # 3. Clear cache endpoint clears both exact & semantic caches
+        clr = await client.post("/v1/cache/clear")
+        assert clr.status_code == 200
+        assert await semantic_cache.size() == 0
+

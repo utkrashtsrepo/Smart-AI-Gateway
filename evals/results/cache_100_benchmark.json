@@ -1,0 +1,46 @@
+{
+  "total_queries": 100,
+  "exact_hits": 25,
+  "semantic_hits": 21,
+  "total_cached_hits": 46,
+  "cache_misses": 54,
+  "cache_hit_rate_pct": 46.0,
+  "exact_hit_rate_pct": 25.0,
+  "semantic_hit_rate_pct": 21.0,
+  "avg_latency_all_ms": 35.69,
+  "avg_latency_exact_hit_ms": 0.51,
+  "avg_latency_semantic_hit_ms": 36.71,
+  "avg_latency_miss_ms": 51.57,
+  "actual_cost_usd": 0.000347,
+  "uncached_baseline_cost_usd": 0.000743,
+  "cost_saved_usd": 0.000396,
+  "cost_savings_pct": 53.27,
+  "by_category": {
+    "unique": {
+      "total": 30,
+      "exact_hit": 0,
+      "semantic_hit": 0,
+      "miss": 30
+    },
+    "exact_repeat": {
+      "total": 25,
+      "exact_hit": 25,
+      "semantic_hit": 0,
+      "miss": 0
+    },
+    "paraphrase": {
+      "total": 30,
+      "exact_hit": 0,
+      "semantic_hit": 20,
+      "miss": 10
+    },
+    "distinct_lookalike": {
+      "total": 15,
+      "exact_hit": 0,
+      "semantic_hit": 1,
+      "miss": 14
+    }
+  },
+  "exact_cache_entries": 54,
+  "semantic_cache_entries": 54
+}

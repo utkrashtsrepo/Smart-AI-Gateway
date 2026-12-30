@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     CACHE_ENABLED: bool = True
     CACHE_TTL_SECONDS: int = 3600
     CACHE_MAX_ENTRIES: int = 1000
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.90
+    SEMANTIC_CACHE_TTL_SECONDS: int = 3600
+    SEMANTIC_CACHE_MAX_ENTRIES: int = 1000
+    SEMANTIC_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
     # Reliability
     MAX_RETRIES: int = 3

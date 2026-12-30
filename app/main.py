@@ -6,18 +6,19 @@ Combines:
 3. Reliability: In-memory response caching, retries with exponential backoff, and automatic fallback.
 """
 
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.cache import response_cache
+from app.cache import response_cache, semantic_cache
 from app.config import get_settings
 from app.database import db_manager
 from app.logger import LLMOpsLogger
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
 
 
 settings = get_settings()
+logger = logging.getLogger("gateway.main")
 app = FastAPI(
     title=settings.APP_TITLE,
     version=settings.APP_VERSION,
@@ -89,6 +91,80 @@ async def health_check() -> Dict[str, Any]:
     }
 
 
+def _extract_single_turn_prompt(messages: List[ChatMessage]) -> Optional[Tuple[str, str]]:
+    """Return (user_prompt, system_prompt) for single-turn queries eligible for semantic caching."""
+    user_msgs = [m.content.strip() for m in messages if m.role == "user" and m.content.strip()]
+    has_assistant = any(m.role == "assistant" for m in messages)
+    if len(user_msgs) != 1 or has_assistant:
+        return None
+    system_msgs = [m.content.strip() for m in messages if m.role == "system" and m.content.strip()]
+    return user_msgs[0], "\n".join(system_msgs)
+
+
+async def _serve_cached_completion(
+    *,
+    cached_result: Dict[str, Any],
+    endpoint: str,
+    request: ChatCompletionRequest,
+    routed_model: str,
+    route_decision: Any,
+    latency_ms: float,
+    cache_type: str,
+    similarity: Optional[float] = None,
+) -> ChatCompletionResponse:
+    """Log a cache hit and construct the ChatCompletionResponse."""
+    prefix = (
+        f"SEMANTIC CACHE HIT (sim={similarity:.2f})"
+        if cache_type == "semantic" and similarity is not None
+        else "CACHE HIT"
+    )
+    await LLMOpsLogger.log_completion(
+        endpoint=endpoint,
+        requested_model=request.model,
+        routed_model=routed_model,
+        route_reason=f"{prefix}; {route_decision.route_reason}",
+        complexity_score=route_decision.complexity_score,
+        input_tokens=cached_result["usage"]["prompt_tokens"],
+        output_tokens=cached_result["usage"]["completion_tokens"],
+        latency_ms=latency_ms,
+        cache_hit=True,
+        status="success",
+        tags=request.tags,
+    )
+
+    metadata: Dict[str, Any] = {
+        "routed_model": routed_model,
+        "complexity_score": route_decision.complexity_score,
+        "route_reason": route_decision.route_reason,
+        "latency_ms": latency_ms,
+        "cost_usd": 0.0,
+        "cache_hit": True,
+        "cache_type": cache_type,
+        "retries": 0,
+        "fallback_used": False,
+    }
+    if similarity is not None:
+        metadata["semantic_similarity"] = round(similarity, 4)
+
+    resp_id_prefix = "semcache" if cache_type == "semantic" else "cache"
+    return ChatCompletionResponse(
+        id=f"{resp_id_prefix}-{uuid.uuid4().hex[:8]}",
+        created=int(time.time()),
+        model=routed_model,
+        choices=[
+            Choice(
+                index=0,
+                message=ChatMessage(
+                    role="assistant",
+                    content=cached_result["choices"][0]["message"]["content"],
+                ),
+            )
+        ],
+        usage=Usage(**cached_result["usage"]),
+        gateway_metadata=metadata,
+    )
+
+
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse, tags=["Chat"])
 async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResponse:
     """OpenAI-compatible chat completion endpoint enriched with Gateway routing and LLMOps."""
@@ -103,8 +179,16 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
     )
     routed_model = route_decision.routed_model
 
-    # Step 2: Response Cache Check
+    # Step 2: Response Cache Check (Tier 1: Exact SHA-256, Tier 2: Semantic Cosine Similarity)
     cache_key = None
+    single_turn = _extract_single_turn_prompt(request.messages)
+    semantic_eligible = (
+        request.use_cache
+        and settings.SEMANTIC_CACHE_ENABLED
+        and single_turn is not None
+        and request.temperature <= 0.8
+    )
+
     if request.use_cache and settings.CACHE_ENABLED:
         msg_dicts = [m.model_dump() for m in request.messages]
         cache_key = response_cache.generate_key(
@@ -116,47 +200,38 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
         cached_result = await response_cache.get(cache_key)
         if cached_result:
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            # Log cache hit ($0.00 cost)
-            await LLMOpsLogger.log_completion(
+            return await _serve_cached_completion(
+                cached_result=cached_result,
                 endpoint=endpoint,
-                requested_model=request.model,
+                request=request,
                 routed_model=routed_model,
-                route_reason=f"CACHE HIT; {route_decision.route_reason}",
-                complexity_score=route_decision.complexity_score,
-                input_tokens=cached_result["usage"]["prompt_tokens"],
-                output_tokens=cached_result["usage"]["completion_tokens"],
+                route_decision=route_decision,
                 latency_ms=latency_ms,
-                cache_hit=True,
-                status="success",
-                tags=request.tags,
+                cache_type="exact",
             )
 
-            # Return cached response with updated gateway metadata
-            return ChatCompletionResponse(
-                id=f"cache-{uuid.uuid4().hex[:8]}",
-                created=int(time.time()),
+    if semantic_eligible and single_turn is not None:
+        user_prompt, system_prompt = single_turn
+        try:
+            sem_result, sim_score = await semantic_cache.get(
+                prompt=user_prompt,
                 model=routed_model,
-                choices=[
-                    Choice(
-                        index=0,
-                        message=ChatMessage(
-                            role="assistant",
-                            content=cached_result["choices"][0]["message"]["content"],
-                        ),
-                    )
-                ],
-                usage=Usage(**cached_result["usage"]),
-                gateway_metadata={
-                    "routed_model": routed_model,
-                    "complexity_score": route_decision.complexity_score,
-                    "route_reason": route_decision.route_reason,
-                    "latency_ms": latency_ms,
-                    "cost_usd": 0.0,
-                    "cache_hit": True,
-                    "retries": 0,
-                    "fallback_used": False,
-                },
+                system_prompt=system_prompt,
             )
+            if sem_result:
+                latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                return await _serve_cached_completion(
+                    cached_result=sem_result,
+                    endpoint=endpoint,
+                    request=request,
+                    routed_model=routed_model,
+                    route_decision=route_decision,
+                    latency_ms=latency_ms,
+                    cache_type="semantic",
+                    similarity=sim_score,
+                )
+        except Exception as exc:
+            logger.warning(f"Semantic cache lookup skipped due to error: {exc}")
 
     # Step 3: Provider Execution with Reliability (Retries + Fallback)
     provider = get_provider()
@@ -231,6 +306,18 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
     if cache_key and request.use_cache and settings.CACHE_ENABLED:
         await response_cache.set(cache_key, response_payload)
 
+    if semantic_eligible and single_turn is not None:
+        user_prompt, system_prompt = single_turn
+        try:
+            await semantic_cache.set(
+                prompt=user_prompt,
+                model=effective_model,
+                data=response_payload,
+                system_prompt=system_prompt,
+            )
+        except Exception as exc:
+            logger.warning(f"Semantic cache store skipped due to error: {exc}")
+
     return ChatCompletionResponse(
         id=response_payload["id"],
         created=response_payload["created"],
@@ -295,7 +382,8 @@ async def get_logs(
 
 @app.post("/v1/cache/clear", tags=["Reliability"])
 async def clear_cache() -> Dict[str, str]:
-    """Manually invalidate and clear the in-memory response cache."""
+    """Manually invalidate and clear both exact and semantic in-memory response caches."""
     await response_cache.clear()
-    return {"message": "Response cache cleared successfully."}
+    await semantic_cache.clear()
+    return {"message": "Response caches (exact + semantic) cleared successfully."}
 

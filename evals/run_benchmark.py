@@ -1,4 +1,4 @@
-"""Benchmark Runner: Evaluates Agent and Gateway performance across 3 Routing Policies.
+===="""Benchmark Runner: Evaluates Agent and Gateway performance across 3 Routing Policies.
 
 Policies Compared:
 1. Policy A: Always-Cheap (Low cost, lower accuracy on complex reasoning)
@@ -22,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app.agent import ToolCallingAgent
-from app.cache import response_cache
+from app.cache import response_cache, semantic_cache
 from app.database import db_manager
 from evals.scorers import composite_score, score_answer, score_tools, score_trajectory
 
@@ -45,8 +45,9 @@ async def evaluate_policy(
       - Tasks that repeat internal tool calls or repeated prompts within the policy will legitimately test cache speed.
       - No cross-policy leakage occurs!
     """
-    # Always isolate policies by clearing cache before each policy run
+    # Always isolate policies by clearing caches before each policy run
     await response_cache.clear()
+    await semantic_cache.clear()
     
     print(f"\n🚀 Running benchmark exam for Policy: [{policy_name.upper()}] ({len(tasks)} tasks, clean cache)...")
     agent = ToolCallingAgent(max_steps=5)
